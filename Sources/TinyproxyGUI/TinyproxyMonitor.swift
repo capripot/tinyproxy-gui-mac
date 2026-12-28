@@ -1,165 +1,109 @@
 import AppKit
 import Foundation
+import TinyproxyCore
 
+/// The UI's state. The checks themselves run in the helper when it's installed, otherwise in this app.
 @MainActor
 final class TinyproxyMonitor: ObservableObject {
-    static let pollInterval: TimeInterval = 60
     static let serviceChangeTimeout: TimeInterval = 30
     static let brewWebsite = URL(string: "https://brew.sh/")!
 
-    @Published private(set) var brewAvailable = true
-    @Published private(set) var installed: Bool?
-    @Published private(set) var running = false
-    @Published private(set) var pid: Int32?
-    @Published private(set) var lastExitCode: Int?
-    @Published private(set) var version: String?
-    @Published private(set) var latestVersion: String?
-    @Published private(set) var outdated = false
+    enum HelperState { case notInstalled, connecting, running, notResponding }
+
+    @Published private(set) var status = StatusSnapshot()
+    @Published private(set) var helperState = HelperState.notInstalled
+    @Published private(set) var helperOutdated = false
     @Published private(set) var busyMessage: String?
     @Published private(set) var isChangingService = false
-    @Published private(set) var lastCheck: Date?
     @Published var showBrewMissingAlert = false
     @Published var showInstallPrompt = false
     @Published var errorMessage: String?
     /// StatusCake push URL; reporting is on when it's set.
     @Published private(set) var pushURL: URL?
-    @Published private(set) var lastReport: StatusReport?
 
-    private var brew: Brew?
-    private var isRefreshing = false
-    private var refreshQueued = false
+    private let localChecker = StatusChecker()
+    private let helper = HelperClient()
     private var installPrompted = false
     private var pollTimer: Timer?
-    private var exitSource: DispatchSourceProcess?
-    private var watchedPid: Int32?
-    private var launchAgentsSource: DispatchSourceFileSystemObject?
-    private var debounceTask: Task<Void, Never>?
-    private var isPushing = false
-    private var reportingActivity: NSObjectProtocol?
 
+    private var brew: Brew? { Brew.locate() }
     var isBusy: Bool { busyMessage != nil || isChangingService }
 
     init() {
-        pushURL = StatusCake.savedPushURL
-        updateReportingActivity()
+        Settings.migrateFromUserDefaults()
+        pushURL = Settings.load().pushURL
     }
 
     func start() {
         guard pollTimer == nil else { return }
-        // Fallback poll. Process exits and `brew services` changes are picked up immediately by the watchers.
-        pollTimer = Timer.scheduledTimer(withTimeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.refresh() }
+        localChecker.onChange = { [weak self] snapshot in
+            guard let self, self.helperState != .running else { return }
+            self.apply(snapshot)
         }
-        watchLaunchAgents()
-        Task { await refresh() }
+        helper.onStatus = { [weak self] snapshot in
+            guard let self, self.helperState == .running else { return }
+            self.apply(snapshot)
+        }
+        helper.onDisconnect = { [weak self] in
+            Task { await self?.update(checkNow: false) }
+        }
+        // The helper sends changes as they happen; this notices when it stops answering, or comes back.
+        pollTimer = Timer.scheduledTimer(withTimeInterval: StatusChecker.pollInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.update(checkNow: false) }
+        }
+        helperOutdated = HelperInstaller.isOutdated
+        Task { await update(checkNow: false) }
     }
 
     // MARK: - Status
 
-    func refresh() async {
-        guard !isRefreshing else {
-            refreshQueued = true
+    func refresh() async { await update(checkNow: true) }
+
+    /// Gets the status from the helper. Without one, or if it doesn't answer, this app does the checks.
+    private func update(checkNow: Bool) async {
+        guard HelperInstaller.isInstalled else {
+            helperState = .notInstalled
+            helper.disconnect()
+            await checkLocally(checkNow: checkNow)
             return
         }
-        isRefreshing = true
-        defer {
-            isRefreshing = false
-            if refreshQueued {
-                refreshQueued = false
-                Task { await refresh() }
-            }
-        }
-
-        guard let brew = brew ?? Brew.locate() else {
-            if brewAvailable { showBrewMissingAlert = true }
-            brewAvailable = false
-            installed = nil
-            running = false
-            lastCheck = Date()
+        if helperState == .notInstalled { helperState = .connecting }
+        guard let snapshot = await helper.status(checkNow: checkNow) else {
+            // It may have been uninstalled while we waited.
+            helperState = HelperInstaller.isInstalled ? .notResponding : .notInstalled
+            await checkLocally(checkNow: checkNow)
             return
         }
-        self.brew = brew
-        brewAvailable = true
+        helperState = .running
+        localChecker.stop()
+        apply(snapshot)
+    }
 
-        // Only a check that just found tinyproxy running counts as "up": after a failed check,
-        // `running` still holds the previous result.
-        var confirmedRunning = false
-        do {
-            let info = try await brew.formulaInfo()
-            installed = !info.installed.isEmpty
-            version = info.installedVersion
-            latestVersion = info.latestVersion
-            outdated = info.outdated ?? false
+    private func checkLocally(checkNow: Bool) async {
+        localChecker.start()
+        if checkNow { await localChecker.refresh() }
+    }
 
-            if installed == true {
-                let service = try await brew.serviceInfo()
-                running = service.running
-                pid = service.running ? service.pid : nil
-                lastExitCode = service.exit_code
-                confirmedRunning = service.running
-            } else {
-                running = false
-                pid = nil
-            }
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-        watchProcessExit(pid: pid)
-        lastCheck = Date()
-        if confirmedRunning { pushStatus() }
+    private func apply(_ snapshot: StatusSnapshot) {
+        guard snapshot != status else { return }
+        let previous = status
+        status = snapshot
+
+        if !snapshot.brewAvailable && previous.brewAvailable { showBrewMissingAlert = true }
+        // Only alert when the error is new, not again after each failed check.
+        if let error = snapshot.error, error != previous.error { errorMessage = error }
 
         // Ask once per launch; the window keeps an Install button afterwards.
-        if installed == false && !installPrompted && !isBusy {
+        if snapshot.installed == false && !installPrompted && !isBusy {
             installPrompted = true
             showInstallPrompt = true
-        }
-    }
-
-    /// Notified by the kernel (kqueue) as soon as the tinyproxy process exits.
-    private func watchProcessExit(pid: Int32?) {
-        guard pid != watchedPid else { return }
-        exitSource?.cancel()
-        exitSource = nil
-        watchedPid = pid
-        guard let pid else { return }
-
-        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
-        source.setEventHandler { [weak self] in
-            Task { @MainActor in await self?.refresh() }
-        }
-        source.resume()
-        exitSource = source
-    }
-
-    /// `brew services start/stop` adds/removes the plist here, so this catches changes made from a terminal too.
-    private func watchLaunchAgents() {
-        let path = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents").path
-        let fd = open(path, O_EVTONLY)
-        guard fd >= 0 else { return }
-
-        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: .main)
-        source.setEventHandler { [weak self] in
-            Task { @MainActor in self?.scheduleDebouncedRefresh() }
-        }
-        source.setCancelHandler { close(fd) }
-        source.resume()
-        launchAgentsSource = source
-    }
-
-    private func scheduleDebouncedRefresh() {
-        debounceTask?.cancel()
-        debounceTask = Task {
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard !Task.isCancelled else { return }
-            await refresh()
         }
     }
 
     // MARK: - Actions
 
     /// Starts or stops the service depending on its current state, then waits until the process
-    /// is actually up (or gone): `brew services` returns as soon as launchd has loaded/unloaded the job.
+    /// is actually up (or gone): launchd returns as soon as it has loaded or unloaded the job.
     func toggleService() async {
         guard let brew else {
             showBrewMissingAlert = true
@@ -169,101 +113,109 @@ final class TinyproxyMonitor: ObservableObject {
         isChangingService = true
         defer { isChangingService = false }
 
-        let shouldRun = !running
-        let deadline = Date().addingTimeInterval(Self.serviceChangeTimeout)
-        let arguments = ["services", shouldRun ? "start" : "stop", Brew.formula]
-        let result = await brew.run(arguments)
-        guard result.succeeded else {
-            errorMessage = BrewError.commandFailed("brew " + arguments.joined(separator: " "), result.stderr)
-                .localizedDescription
+        let shouldRun = !status.running
+        guard await report({
+            if shouldRun {
+                try await BootService.start(brew: brew)
+            } else {
+                try await BootService.stop(brew: brew)
+            }
+        }) else {
             await refresh()
             return
         }
 
+        let deadline = Date().addingTimeInterval(Self.serviceChangeTimeout)
         while Date() < deadline {
-            if let service = try? await brew.serviceInfo(), service.running == shouldRun { break }
+            if let service = try? await TinyproxyService.state(brew: brew), service.running == shouldRun { break }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
         await refresh()
     }
 
     func install() async {
-        await perform("Installing tinyproxy with Homebrew…", ["install", Brew.formula])
+        await perform("Installing tinyproxy with Homebrew…") { try await $0.runChecked(["install", Brew.formula]) }
     }
 
     func upgrade() async {
-        let wasRunning = running
-        await perform("Upgrading tinyproxy…", ["upgrade", Brew.formula])
-        if wasRunning {
-            await perform("Restarting tinyproxy…", ["services", "restart", Brew.formula])
+        let wasRunning = status.running
+        let startsAtBoot = status.startsAt == .boot
+        let upgraded = await perform("Upgrading tinyproxy…") { try await $0.runChecked(["upgrade", Brew.formula]) }
+        guard upgraded, wasRunning else { return }
+        await perform("Restarting tinyproxy…") { brew in
+            if startsAtBoot {
+                try await BootService.start(brew: brew)
+            } else {
+                try await brew.runChecked(["services", "restart", Brew.formula])
+            }
         }
     }
 
-    private func perform(_ message: String, _ arguments: [String]) async {
+    @discardableResult
+    private func perform(_ message: String, _ action: (Brew) async throws -> Void) async -> Bool {
         guard let brew else {
             showBrewMissingAlert = true
-            return
+            return false
         }
-        guard !isBusy else { return }
+        guard !isBusy else { return false }
         busyMessage = message
-        let result = await brew.run(arguments)
+        let succeeded = await report { try await action(brew) }
         busyMessage = nil
-        if !result.succeeded {
-            errorMessage = BrewError.commandFailed("brew " + arguments.joined(separator: " "), result.stderr)
-                .localizedDescription
-        }
         await refresh()
+        return succeeded
+    }
+
+    /// Runs an action and shows its error, unless the user canceled the password prompt.
+    private func report(_ action: () async throws -> Void) async -> Bool {
+        do {
+            try await action()
+            return true
+        } catch AdministratorError.canceled {
+            return false
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
     }
 
     func openBrewWebsite() {
         NSWorkspace.shared.open(Self.brewWebsite)
     }
 
+    // MARK: - Helper
+
+    func installHelper() async {
+        await changeHelper("Installing the helper…", HelperInstaller.install)
+    }
+
+    func uninstallHelper() async {
+        await changeHelper("Removing the helper…", HelperInstaller.uninstall)
+    }
+
+    private func changeHelper(_ message: String, _ action: () async throws -> Void) async {
+        guard !isBusy else { return }
+        busyMessage = message
+        _ = await report(action)
+        helper.disconnect()
+        helperOutdated = HelperInstaller.isOutdated
+        await update(checkNow: false)
+        busyMessage = nil
+    }
+
     // MARK: - Online status reporting
 
     func setPushURL(_ url: URL?) {
         guard url != pushURL else { return }
-        if let url {
-            UserDefaults.standard.set(url.absoluteString, forKey: StatusCake.pushURLKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: StatusCake.pushURLKey)
+        do {
+            try Settings(pushURL: url).save()
+        } catch {
+            errorMessage = error.localizedDescription
+            return
         }
         pushURL = url
-        lastReport = nil
-        updateReportingActivity()
-        // Check now, which pushes right away if tinyproxy is running.
-        if url != nil { Task { await refresh() } }
-    }
-
-    private func pushStatus() {
-        guard let url = pushURL, !isPushing else { return }
-        isPushing = true
-        Task {
-            defer { isPushing = false }
-            let report: StatusReport
-            do {
-                try await StatusCake.push(to: url)
-                report = StatusReport(date: Date(), error: nil)
-            } catch {
-                report = StatusReport(date: Date(), error: error.localizedDescription)
-            }
-            // Ignore the result if the URL was changed while the push was in flight.
-            if url == pushURL { lastReport = report }
-        }
-    }
-
-    /// App Nap can delay the once-a-minute check by minutes when the app is in the background,
-    /// which StatusCake would see as tinyproxy being down. Opt out while reporting is on.
-    private func updateReportingActivity() {
-        if pushURL != nil, reportingActivity == nil {
-            reportingActivity = ProcessInfo.processInfo.beginActivity(
-                options: .userInitiatedAllowingIdleSystemSleep,
-                reason: "Reporting tinyproxy's status to StatusCake"
-            )
-        } else if pushURL == nil, let activity = reportingActivity {
-            ProcessInfo.processInfo.endActivity(activity)
-            reportingActivity = nil
-        }
+        status.lastReport = nil
+        localChecker.reloadSettings()
+        if helperState == .running { helper.settingsChanged() }
     }
 
     // MARK: - Logs
@@ -271,7 +223,7 @@ final class TinyproxyMonitor: ObservableObject {
     private static let consoleApp = URL(fileURLWithPath: "/System/Applications/Utilities/Console.app")
 
     func openLogs() {
-        guard let brew = brew ?? Brew.locate() else {
+        guard let brew else {
             showBrewMissingAlert = true
             return
         }
@@ -291,12 +243,6 @@ final class TinyproxyMonitor: ObservableObject {
         }
         NSWorkspace.shared.open([logFile], withApplicationAt: Self.consoleApp, configuration: configuration)
     }
-}
-
-struct StatusReport {
-    let date: Date
-    /// nil when StatusCake accepted the push.
-    let error: String?
 }
 
 /// The few settings we need from tinyproxy.conf.

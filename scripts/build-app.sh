@@ -9,12 +9,12 @@ cd "$(dirname "$0")/.."
 # refers to the host macOS, not the binary: both slices still target macOS 13.
 BUILD="swift build -c release --arch arm64 --arch x86_64"
 $BUILD
-BIN="$($BUILD --show-bin-path)/TinyproxyGUI"
+BIN="$($BUILD --show-bin-path)"
 
 APP="build/Tinyproxy.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/TinyproxyGUI"
+cp "$BIN/TinyproxyGUI" "$BIN/TinyproxyHelper" "$APP/Contents/MacOS/"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns Resources/StatusIcon.tiff "$APP/Contents/Resources/"
 
@@ -25,6 +25,8 @@ if COMMIT="$(git rev-parse --short HEAD 2>/dev/null)"; then
     /usr/libexec/PlistBuddy -c "Add :TinyproxyGUIGitCommit string $COMMIT" "$APP/Contents/Info.plist"
 fi
 
+# Nested code first: the app's signature covers the helper's.
+codesign --force --sign - --identifier com.capripot.tinyproxy-gui.helper "$APP/Contents/MacOS/TinyproxyHelper"
 codesign --force --sign - "$APP"
 
 echo "Built $APP ($(lipo -archs "$APP/Contents/MacOS/TinyproxyGUI"))"

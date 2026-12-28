@@ -41,11 +41,11 @@ struct TinyproxyCommands: Commands {
         }
 
         CommandMenu("Tinyproxy") {
-            Button(monitor.running ? "Stop" : "Start") {
+            Button(monitor.status.running ? "Stop" : "Start") {
                 Task { await monitor.toggleService() }
             }
             .keyboardShortcut("s", modifiers: [.command, .shift])
-            .disabled(monitor.installed != true || monitor.isBusy)
+            .disabled(monitor.status.installed != true || monitor.isBusy)
 
             Button("Refresh") {
                 Task { await monitor.refresh() }
@@ -55,6 +55,12 @@ struct TinyproxyCommands: Commands {
             Divider()
             Button(StatusReportingDialog.menuTitle) {
                 StatusReportingDialog.present(for: monitor)
+            }
+
+            Divider()
+            ForEach(HelperDialog.actions(for: monitor), id: \.self) { action in
+                Button(action.menuTitle) { HelperDialog.present(action, for: monitor) }
+                    .disabled(monitor.isBusy)
             }
         }
 
@@ -209,6 +215,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         reporting.target = self
         menu.addItem(reporting)
 
+        for action in HelperDialog.actions(for: monitor) {
+            let item = NSMenuItem(title: action.menuTitle, action: #selector(changeHelper), keyEquivalent: "")
+            item.target = self
+            // An item without an action is disabled.
+            if monitor.isBusy { item.action = nil }
+            item.representedObject = action
+            menu.addItem(item)
+        }
+
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Tinyproxy", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
@@ -224,5 +239,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func configureReporting() {
         StatusReportingDialog.present(for: monitor)
+    }
+
+    @objc private func changeHelper(_ sender: NSMenuItem) {
+        guard let action = sender.representedObject as? HelperDialog.Action else { return }
+        HelperDialog.present(action, for: monitor)
     }
 }

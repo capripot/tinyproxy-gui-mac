@@ -5,6 +5,8 @@ let package = Package(
     name: "TinyproxyGUI",
     platforms: [.macOS(.v13)],
     targets: [
-        .executableTarget(name: "TinyproxyGUI")
+        .target(name: "TinyproxyCore"),
+        .executableTarget(name: "TinyproxyGUI", dependencies: ["TinyproxyCore"]),
+        .executableTarget(name: "TinyproxyHelper", dependencies: ["TinyproxyCore"]),
     ]
 )
