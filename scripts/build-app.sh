@@ -5,16 +5,25 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
-# The "x86_64 architecture is deprecated for your deployment target" warning
-# refers to the host macOS, not the binary: both slices still target macOS 13.
-BUILD="swift build -c release --arch arm64 --arch x86_64"
-$BUILD
-BIN="$($BUILD --show-bin-path)"
+# Build each architecture on its own, then merge them. With `--arch arm64 --arch x86_64`, SwiftPM
+# takes the host's macOS as the deployment target and warns that x86_64 is deprecated for it.
+# Naming the target explicitly avoids that. Keep the version in step with Package.swift.
+build() {
+    ARCH="$1"
+    shift
+    swift build -c release --triple "$ARCH-apple-macosx13.0" --scratch-path ".build/$ARCH" "$@"
+}
+build arm64
+build x86_64
+ARM_BIN="$(build arm64 --show-bin-path)"
+INTEL_BIN="$(build x86_64 --show-bin-path)"
 
 APP="build/Tinyproxy.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN/TinyproxyGUI" "$BIN/TinyproxyHelper" "$APP/Contents/MacOS/"
+for NAME in TinyproxyGUI TinyproxyHelper; do
+    lipo -create "$ARM_BIN/$NAME" "$INTEL_BIN/$NAME" -output "$APP/Contents/MacOS/$NAME"
+done
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns Resources/StatusIcon.tiff "$APP/Contents/Resources/"
 
